@@ -83,7 +83,8 @@ const PAY_METHODS = ['Cash','MTN Mobile Money','Airtel Money','Zamtel Kwacha','B
 
 const cfgOk = typeof SUPABASE_URL !== 'undefined' && typeof SUPABASE_ANON_KEY !== 'undefined' && !SUPABASE_URL.includes('YOUR-PROJECT');
 const sb = cfgOk ? supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
-const state = { session:null, profile:null, phone:'', view:null, authMode:'login', jobs:{}, photos:{}, adminTab:'people', posted:null, manage:null, manageToken:null };
+const state = { session:null, profile:null, phone:'', view:null, authMode:'login', jobs:{}, photos:{}, adminTab:'people', posted:null, manage:null, manageJob:null, unread:0, busy:false };
+let notifTimer = null;
 const app = document.getElementById('app');
 const $ = (s, r=document) => r.querySelector(s);
 
@@ -100,7 +101,10 @@ const waLink = (phone, msg) => { const d = phoneDigits(phone); return d ? `https
 const phoneField = value => `<div class="phone"><span>+26</span><input name="phone" type="tel" inputmode="numeric" pattern="0[0-9]{9}" minlength="10" maxlength="10" required placeholder="0971234567" value="${esc(value)}" title="10 digits starting with 0, e.g. 0971234567"></div>`;
 const localPhone = ph => { const d = phoneDigits(ph); return d.startsWith('260') && d.length === 12 ? '0' + d.slice(3) : ''; };
 const validPhone = p => /^0\d{9}$/.test(String(p || ''));
-document.addEventListener('input', e => { if (e.target.matches('input[name=phone]')) e.target.value = e.target.value.replace(/\D/g, '').slice(0, 10); });
+document.addEventListener('input', e => {
+  if (e.target.matches('input[name=phone]')) e.target.value = e.target.value.replace(/\D/g, '').slice(0, 10);
+  if (e.target.matches('input[name=pin]')) e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6);
+});
 const stars = s => s && s.review_count > 0 ? `★ ${s.avg_rating} (${s.review_count})` : 'New';
 const opts = (list, sel) => list.map(x => `<option ${x===sel?'selected':''}>${esc(x)}</option>`).join('');
 const initials = n => String(n||'?').trim().split(/\s+/).map(w => w[0]).slice(0,2).join('').toUpperCase();
@@ -112,14 +116,20 @@ function openModal(html){ $('#sheet').innerHTML = html; $('#modal').classList.re
 function closeModal(){ $('#modal').classList.add('hidden'); }
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
 $('#areas').innerHTML = AREAS.map(a => `<option value="${esc(a)}">`).join('');
-const siteUrl = () => (typeof SITE_URL !== 'undefined' && SITE_URL && !SITE_URL.includes('YOUR-NAME')) ? SITE_URL : (location.origin + location.pathname);
 
 const displayName = p => p.is_admin ? 'Admin' : p.full_name;
+const hirerOnly = p => !!p && p.is_hirer === true && p.is_worker === false && !p.is_admin;
 const tabsFor = () => {
-  const t = [['jobs','Find jobs'],['applications','My applications'],['profile','Profile']];
-  if (state.profile && state.profile.is_admin) t.push(['admin','Admin']);
+  const p = state.profile, t = [];
+  if (hirerOnly(p)) t.push(['myjobs','My jobs']);
+  else { t.push(['jobs','Find jobs'],['applications','My applications']); if (p && p.is_hirer) t.push(['myjobs','My jobs']); }
+  t.push(['notifications','Notifications'],['profile','Profile']);
+  if (p && p.is_admin) t.push(['admin','Admin']);
   return t;
 };
+const jobTag = j => (j.approval_status === 'pending' && j.status === 'open') ? '<span class="tag amb">Waiting for approval</span>'
+  : j.approval_status === 'rejected' ? '<span class="tag red">Not approved</span>'
+  : ({ open:'<span class="tag">Open</span>', assigned:'<span class="tag amb">In progress</span>', completed:'<span class="tag gray">Completed</span>', cancelled:'<span class="tag red">Cancelled</span>' }[j.status] || '');
 
 async function getStats(ids){
   ids = [...new Set(ids)].filter(Boolean); if (!ids.length) return {};
@@ -176,9 +186,19 @@ async function uploadAvatar(file){
   const { error: e2 } = await sb.from('profiles').update({ avatar_url: url }).eq('id', uid);
   if (e2) throw e2;
 }
+/* verification photo: private bucket, only the admin can open it */
+async function uploadVerification(file){
+  const { data: { session } } = await sb.auth.getSession();
+  const uid = session.user.id, path = `${uid}/verify.jpg`;
+  const blob = await resizeImage(file, 900, 0.85);
+  const { error } = await sb.storage.from('verification').upload(path, blob, { upsert:true, contentType:'image/jpeg' });
+  if (error) throw error;
+  const { error: e2 } = await sb.from('profiles').update({ verification_path: path }).eq('id', uid);
+  if (e2) throw e2;
+}
 document.addEventListener('change', e => {
-  if (e.target.matches('input[type=file][name=photo]')) {
-    const f = e.target.files[0], box = document.getElementById('photoPrev');
+  if (e.target.matches('input[type=file][data-prev]')) {
+    const f = e.target.files[0], box = document.getElementById(e.target.dataset.prev);
     if (f && box) box.innerHTML = `<img class="av" style="width:96px;height:96px" src="${URL.createObjectURL(f)}" alt="">`;
   }
   if (e.target.matches('input[type=file][name=photos]')) {
@@ -187,9 +207,11 @@ document.addEventListener('change', e => {
     if (e.target.files.length > 4) toast('Only the first 4 photos will be used');
   }
 });
-const photoField = (current, name, required) => `<label>Profile photo ${required ? '(required)' : ''}</label>
-  <div class="row"><div id="photoPrev">${current ? avatar(current, name, 96) : '<span class="av" style="width:96px;height:96px;font-size:34px">📷</span>'}</div>
-  <div class="sp"><input name="photo" type="file" accept="image/*" ${required?'required':''}><div class="muted" style="margin-top:4px">A clear photo of your face. Admins check it before approving you.</div></div></div>`;
+const photoField = (current, name, o) => `<label>${o.label}</label>
+  <div class="row"><div id="${o.prev}">${current ? avatar(current, name, 96) : '<span class="av" style="width:96px;height:96px;font-size:34px">📷</span>'}</div>
+  <div class="sp"><input name="${o.field}" type="file" accept="image/*" data-prev="${o.prev}" ${o.required?'required':''}><div class="muted" style="margin-top:4px">${o.hint}</div></div></div>`;
+const VERIFY_FIELD = { field:'verify', prev:'verifyPrev', label:'Verification photo (required)', hint:'A clear photo of your face for identification. Only the admin can see it. This is NOT your profile picture.' };
+const PROFILE_FIELD = { field:'photo', prev:'photoPrev', label:'Profile picture (optional)', hint:'Can be anything you like. Hirers see this one.' };
 
 /* ---------- job location: hirer pin + landmark; worker map + navigation ---------- */
 const locationFields = loc => {
@@ -212,25 +234,39 @@ function navBlock(loc, j){
     <a class="btn sm sec" target="_blank" rel="noopener" href="${esc(base + '&travelmode=walking')}">Walking directions</a></div></div>`;
 }
 
-/* ---------- routing: guests use #/post and #/manage/<private token> ---------- */
+/* ---------- routing: #/post and #/manage/<job id> ---------- */
 const route = () => {
   const h = location.hash || '';
-  if (h.startsWith('#/manage/')) return { page:'manage', token: decodeURIComponent(h.slice(9)) };
+  if (h.startsWith('#/manage/')) return { page:'manage', id: decodeURIComponent(h.slice(9)) };
   if (h === '#/post') return { page:'post' };
   return { page:'app' };
 };
 window.addEventListener('hashchange', () => { if (route().page !== 'post') state.posted = null; render(); window.scrollTo(0,0); });
 
-/* ---------- startup & worker auth ---------- */
+/* ---------- notifications badge ---------- */
+async function refreshUnread(announce){
+  if (!state.session) return;
+  const { count } = await sb.from('notifications').select('id', { count:'exact', head:true }).eq('user_id', state.session.user.id).eq('is_read', false);
+  const n = count || 0;
+  if (announce && n > state.unread) toast('🔔 You have a new notification');
+  state.unread = n; updateBadge();
+}
+function updateBadge(){ const b = document.getElementById('navNotif'); if (b) b.textContent = 'Notifications' + (state.unread ? ` (${state.unread})` : ''); }
+function startNotifPoll(){ if (notifTimer) return; refreshUnread(false); notifTimer = setInterval(() => refreshUnread(true), 30000); }
+
+/* ---------- startup & auth ---------- */
 async function init(){
   if (!cfgOk) { app.innerHTML = '<div class="wrap"><div class="card"><h2>Setup needed</h2><p>Open <b>config.js</b> and paste your Supabase URL and anon key. See README.md.</p></div></div>'; return; }
   const { data } = await sb.auth.getSession();
   state.session = data.session;
   sb.auth.onAuthStateChange((ev, s) => {
-    if (ev === 'SIGNED_OUT') { state.session = null; state.profile = null; render(); }
+    if (ev === 'SIGNED_OUT') {
+      state.session = null; state.profile = null; state.view = null; state.unread = 0; state.posted = null;
+      clearInterval(notifTimer); notifTimer = null; render();
+    }
     else if (ev === 'SIGNED_IN') {
       state.session = s;
-      if (state.profile) return;
+      if (state.busy || state.profile) return;
       setTimeout(async () => { await loadProfile(); render(); }, 0);
     }
   });
@@ -243,7 +279,7 @@ async function loadProfile(){
   const { data: p } = await sb.from('profiles').select('*').eq('id', uid).single();
   const { data: c } = await sb.from('private_contacts').select('phone').eq('user_id', uid).single();
   state.profile = p; state.phone = c ? c.phone : '';
-  if (p) { const tabs = tabsFor(); if (!state.view || !tabs.some(t => t[0] === state.view)) state.view = tabs[0][0]; }
+  if (p) { const tabs = tabsFor(); if (!state.view || !tabs.some(t => t[0] === state.view)) state.view = tabs[0][0]; startNotifPoll(); }
 }
 
 function renderAuth(){
@@ -252,64 +288,50 @@ function renderAuth(){
     <div class="card" style="text-align:center"><div class="brand" style="font-size:26px">Z Freelancer</div>
     <p class="muted">Find odd jobs. Find people to do them.</p>
     <a class="btn big full" href="#/post">📋 I need something done: post a job</a>
-    <div class="muted" style="margin-top:6px">No account needed</div></div>
-    <div class="card"><h3>Looking for work?</h3>
+    <div class="muted" style="margin-top:6px">We set up a free account for you with your phone number and a PIN</div></div>
+    <div class="card"><h3>Log in or find work</h3>
       <div class="tabs" style="margin-top:8px"><button data-act="authMode" data-m="login" class="${su?'':'on'}">Log in</button><button data-act="authMode" data-m="signup" class="${su?'on':''}">Sign up as a worker</button></div>
       <form data-form="${su?'signup':'login'}">
         ${su ? `<div class="grid"><div><label>First name</label><input name="first_name" required maxlength="50" autocomplete="given-name"></div>
         <div><label>Last name</label><input name="last_name" required maxlength="50" autocomplete="family-name"></div></div>
         <label>Phone (WhatsApp number, 10 digits)</label>${phoneField('')}
         <label>Your area</label><input name="area" list="areas" placeholder="e.g. Chilenje" required>
-        ${photoField('', '', true)}
+        ${photoField('', '', { ...VERIFY_FIELD, required:true })}
+        ${photoField('', '', PROFILE_FIELD)}
         <label>Email (optional)</label><input name="email" type="email" autocomplete="email" placeholder="Leave blank if you don't have one">`
         : `<label>Phone number or email</label><input name="login_id" required autocomplete="username" placeholder="0971234567">`}
-        <label>Password</label><input name="password" type="password" minlength="6" required autocomplete="${su?'new-password':'current-password'}">
+        <label>${su ? 'Password' : 'Password or PIN'}</label><input name="password" type="password" minlength="6" required autocomplete="${su?'new-password':'current-password'}">
         <button class="btn full">${su?'Create account':'Log in'}</button>
       </form>
-      ${su ? '<p class="muted" style="margin-bottom:0">New worker accounts are checked by an admin before you can apply for jobs. This usually takes a short while.</p>' : ''}
+      ${su ? '<p class="muted" style="margin-bottom:0">Your account is active as soon as you sign up. The verification photo is only seen by the admin.</p>' : '<p class="muted" style="margin-bottom:0">Hirers: log in with the phone number and PIN you chose when you posted your first job.</p>'}
     </div></div>`;
 }
 
-function renderPhotoGate(){
+function renderVerifyGate(){
   const p = state.profile;
-  app.innerHTML = `<div class="wrap"><div class="card"><h2>Add your profile photo</h2>
-    <p class="muted">Hi ${esc(p.first_name || p.full_name)}! A profile photo is required so hirers can trust who they choose.</p>
-    <form data-form="photo">${photoField('', p.full_name, true)}<button class="btn full">Save photo</button></form>
+  app.innerHTML = `<div class="wrap"><div class="card"><h2>Add your verification photo</h2>
+    <p class="muted">Hi ${esc(p.first_name || p.full_name)}! To keep Z Freelancer safe we need a clear photo of your face. Only the admin can see it.</p>
+    <form data-form="verify">${photoField('', '', { ...VERIFY_FIELD, required:true })}<button class="btn full">Save and continue</button></form>
     <p style="margin-bottom:0"><button class="link" data-act="logout">Log out</button></p></div></div>`;
 }
 
-function renderWaiting(kind){
-  const p = state.profile;
-  app.innerHTML = `<div class="wrap"><div class="card" style="text-align:center">
-    ${avatar(p.avatar_url, p.full_name, 96)}
-    <h2 style="margin-top:10px">${kind === 'pending' ? 'Waiting for approval' : 'Account not approved'}</h2>
-    <p class="muted">${kind === 'pending'
-      ? `Thanks ${esc(p.first_name || p.full_name)}! An admin is checking your details. You'll be able to see and apply for jobs as soon as you're approved.`
-      : 'Your account was not approved. If you think this is a mistake, please contact support.'}</p>
-    <div class="row" style="justify-content:center">${kind === 'pending' ? '<button class="btn" data-act="refresh">Check again</button>' : ''}<button class="btn sec" data-act="logout">Log out</button></div>
-  </div></div>`;
-}
-
-/* ---------- main shell (workers and admins) ---------- */
+/* ---------- main shell ---------- */
 function render(){
   const r = route();
   if (!cfgOk) return;
-  if (r.page === 'post') return renderGuestPost();
-  if (r.page === 'manage') return renderManage(r.token);
+  if (r.page === 'post' && !state.session) return renderPost();
   if (!state.session) return renderAuth();
   const p = state.profile;
   if (!p) { app.innerHTML = '<p class="muted wrap">Loading…</p>'; return; }
-  if (p.is_suspended) { app.innerHTML = '<div class="wrap"><div class="card"><h2>Account suspended</h2><p>Your account has been suspended after reports. Contact support if you think this is a mistake.</p><button class="btn" data-act="logout">Log out</button></div></div>'; return; }
-  if (!p.is_admin) {
-    if (!p.avatar_url) return renderPhotoGate();
-    if (p.approval_status === 'pending') return renderWaiting('pending');
-    if (p.approval_status === 'rejected') return renderWaiting('rejected');
-  }
+  if (p.is_suspended) { app.innerHTML = '<div class="wrap"><div class="card"><h2>Account suspended</h2><p>Your account has been suspended. Contact support if you think this is a mistake.</p><button class="btn" data-act="logout">Log out</button></div></div>'; return; }
+  if (!p.is_admin && !hirerOnly(p) && !p.verification_path) return renderVerifyGate();
+  if (r.page === 'post') return renderPost();
+  if (r.page === 'manage') return renderManage(r.id);
   const tabs = tabsFor();
   app.innerHTML = `<header>${avatar(p.avatar_url, displayName(p), 32)}<div class="brand">Z Freelancer${p.is_admin ? ' <span class="tag">Admin</span>' : ''}</div>
     <a class="btn sec sm" href="#/post">Post a job</a>
     <button class="link" data-act="logout">Log out</button></header>
-    <nav>${tabs.map(t => `<button data-act="goto" data-v="${t[0]}" class="${state.view===t[0]?'on':''}">${t[1]}</button>`).join('')}</nav>
+    <nav>${tabs.map(t => `<button ${t[0]==='notifications'?'id="navNotif"':''} data-act="goto" data-v="${t[0]}" class="${state.view===t[0]?'on':''}">${t[1]}${t[0]==='notifications' && state.unread ? ` (${state.unread})` : ''}</button>`).join('')}</nav>
     <main id="content"></main>`;
   (views[state.view] || views.profile)($('#content'));
 }
@@ -385,21 +407,58 @@ async function viewApplications(el){
   }).join('') : '<div class="card muted">You haven\'t applied to anything yet. Go to <b>Find jobs</b>.</div>');
 }
 
-/* ---------- profile (workers) ---------- */
+/* ---------- HIRER: my jobs ---------- */
+async function viewMyJobs(el){
+  el.innerHTML = '<p class="muted">Loading…</p>';
+  const { data: jobs, error } = await sb.from('jobs').select('*').eq('hirer_id', state.profile.id).order('created_at',{ascending:false});
+  if (error) return toast(error.message);
+  const ids = (jobs||[]).map(j => j.id), pend = {};
+  if (ids.length) {
+    const { data: apps } = await sb.from('applications').select('job_id,status').in('job_id', ids);
+    (apps||[]).forEach(a => { if (a.status === 'pending') pend[a.job_id] = (pend[a.job_id] || 0) + 1; });
+  }
+  el.innerHTML = '<div class="row"><h2 class="sp" style="margin:0">My jobs</h2><a class="btn sm" href="#/post">+ Post a job</a></div><div style="height:10px"></div>'
+    + ((jobs||[]).length ? jobs.map(j => `<div class="card"><div class="row"><h3 class="sp">${esc(j.title)}</h3><span class="price">${money(j.budget)}</span></div>
+      <div class="row" style="margin:4px 0">${jobTag(j)}<span class="muted">📍 ${esc(j.area)}</span><span class="muted">${ago(j.created_at)}</span>
+      ${pend[j.id] ? `<span class="tag amb">${pend[j.id]} applicant${pend[j.id]>1?'s':''}</span>` : ''}</div>
+      <a class="btn sm" href="#/manage/${esc(j.id)}">Open</a></div>`).join('')
+      : '<div class="card muted">You have not posted any jobs yet.</div>');
+}
+
+/* ---------- notifications ---------- */
+async function viewNotifications(el){
+  el.innerHTML = '<p class="muted">Loading…</p>';
+  const uid = state.profile.id;
+  const { data, error } = await sb.from('notifications').select('*').eq('user_id', uid).order('created_at',{ascending:false}).limit(60);
+  if (error) return toast(error.message);
+  const rows = data || [];
+  el.innerHTML = '<h2>Notifications</h2>' + (rows.length ? rows.map(n => `<div class="card" data-act="openNotif" data-kind="${esc(n.kind)}" data-link="${esc(n.link || '')}" style="cursor:pointer;${n.is_read ? '' : 'border-color:var(--g)'}">
+      <div class="row"><b class="sp">${esc(n.title)}</b>${n.is_read ? '' : '<span class="tag">New</span>'}</div>
+      ${n.body ? `<div class="muted">${esc(n.body)}</div>` : ''}<div class="muted" style="font-size:12px;margin-top:2px">${ago(n.created_at)}</div></div>`).join('')
+    : '<div class="card muted">Nothing yet. You will be notified here when something happens.</div>');
+  if (rows.some(n => !n.is_read)) {
+    await sb.from('notifications').update({ is_read:true }).eq('user_id', uid).eq('is_read', false);
+    state.unread = 0; updateBadge();
+  }
+}
+
+/* ---------- profile ---------- */
 async function viewProfile(el){
-  const p = state.profile, s = (await getStats([p.id]))[p.id];
+  const p = state.profile, h = hirerOnly(p), s = (await getStats([p.id]))[p.id];
   el.innerHTML = `<h2>My profile</h2>
-    <div class="card row">${avatar(p.avatar_url, displayName(p), 56)}<div><b>${esc(displayName(p))}</b><div class="muted">${stars(s)} · ${s ? s.jobs_done : 0} jobs done</div></div></div>
+    <div class="card row">${avatar(p.avatar_url, displayName(p), 56)}<div><b>${esc(displayName(p))}</b><div class="muted">${h ? 'Hirer account' : `${stars(s)} · ${s ? s.jobs_done : 0} jobs done`}</div></div></div>
     <div class="card"><form data-form="profile">
       <div class="grid"><div><label>First name</label><input name="first_name" required maxlength="50" value="${esc(p.first_name)}"></div>
       <div><label>Last name</label><input name="last_name" required maxlength="50" value="${esc(p.last_name)}"></div></div>
-      ${photoField(p.avatar_url, p.full_name, false)}
-      <label>Phone (10 digits, shared only with a hirer who accepts you)</label>${phoneField(localPhone(state.phone))}
+      ${h ? '' : photoField(p.avatar_url, p.full_name, PROFILE_FIELD)}
+      <label>Phone (10 digits, shared only with the person you work with)</label>${phoneField(localPhone(state.phone))}
       <label>Area</label><input name="area" list="areas" required value="${esc(p.area)}">
-      <label>About me</label><textarea name="bio" maxlength="500" placeholder="Experience, tools you have, how you work">${esc(p.bio)}</textarea>
+      ${h ? '' : `<label>About me</label><textarea name="bio" maxlength="500" placeholder="Experience, tools you have, how you work">${esc(p.bio)}</textarea>
       <label>Work I do</label>
       ${CATEGORIES.map(c => `<label class="chk"><input type="checkbox" name="cat" value="${esc(c)}" ${p.categories.includes(c)?'checked':''}> ${esc(c)}</label>`).join('')}
       <label class="chk" style="margin-top:12px"><input type="checkbox" name="available" ${p.available?'checked':''}> I'm available for work</label>
+      ${p.is_admin ? '' : `<div class="note">${p.verification_path ? '✓ Verification photo on file. Only the admin can see it.' : 'No verification photo yet.'}</div>
+      <label>Replace verification photo (optional)</label><input name="verify" type="file" accept="image/*">`}`}
       <button class="btn full">Save profile</button></form></div>`;
 }
 
@@ -407,34 +466,29 @@ async function viewProfile(el){
 async function viewAdmin(el){
   el.innerHTML = '<p class="muted">Loading…</p>';
   const count = async (table, build) => { const { count } = await build(sb.from(table).select('id', { count:'exact', head:true })); return count || 0; };
-  const [pend, recent, pjobs, rjobs, reps, nMembers, nOpen, nDone, nPaid] = await Promise.all([
-    sb.from('profiles').select('*').eq('approval_status','pending').eq('is_admin', false).order('created_at'),
-    sb.from('profiles').select('*').eq('approval_status','approved').eq('is_admin', false).order('created_at',{ascending:false}).limit(25),
+  const [members, pjobs, rjobs, reps, nMembers, nOpen, nDone, nPaid] = await Promise.all([
+    sb.from('profiles').select('*').eq('is_admin', false).order('created_at',{ascending:false}).limit(40),
     sb.from('jobs').select('*').eq('approval_status','pending').eq('status','open').order('created_at'),
     sb.from('jobs').select('id,title,area,status,approval_status,payment_status,hirer_name,created_at').order('created_at',{ascending:false}).limit(30),
     sb.from('reports').select('*, reporter:profiles!reports_reporter_id_fkey(full_name), reported:profiles!reports_reported_user_id_fkey(id, full_name, is_suspended), job:jobs(title)').order('created_at',{ascending:false}).limit(50),
-    count('profiles', q => q.eq('approval_status','approved').eq('is_admin', false)),
+    count('profiles', q => q.eq('is_admin', false).eq('is_worker', true)),
     count('jobs', q => q.eq('status','open').eq('approval_status','approved')),
     count('jobs', q => q.eq('status','completed')),
     count('jobs', q => q.eq('payment_status','confirmed'))
   ]);
-  const people = pend.data || [], jobsP = pjobs.data || [], reports = reps.data || [];
+  const people = members.data || [], jobsP = pjobs.data || [], reports = reps.data || [];
   const pjIds = jobsP.map(j => j.id);
   const [phones, jobPhones, jobPhotos, jobLocs] = await Promise.all([getPhones(people.map(u => u.id)), getHirerPhones(pjIds), getPhotos(pjIds), getLocations(pjIds)]);
   const tab = state.adminTab;
   const T = (id, label, n) => `<button data-act="adminTab" data-t="${id}" class="${tab===id?'on':''}">${label}${n ? ` (${n})` : ''}</button>`;
   let body = '';
   if (tab === 'people') {
-    body = '<h2>Workers waiting for approval</h2>' + (people.length ? people.map(u => `<div class="card">
-      <div class="row">${avatar(u.avatar_url, u.full_name, 64)}<div class="sp"><b>${esc(u.full_name)}</b>
+    body = '<h2>Members</h2>' + (people.length ? people.map(u => `<div class="card">
+      <div class="row">${avatar(u.avatar_url, u.full_name, 48)}<div class="sp"><b>${esc(u.full_name)}</b> ${u.is_hirer && u.is_worker === false ? '<span class="tag gray">Hirer</span>' : ''} ${u.is_suspended ? '<span class="tag red">Suspended</span>' : ''}
       <div class="muted">📍 ${esc(u.area)} · 📞 ${esc(phones[u.id]||'')} · ${ago(u.created_at)}</div></div></div>
-      ${u.avatar_url ? '' : '<div class="note">No profile photo yet, so this person cannot be approved.</div>'}
-      <div class="row" style="margin-top:8px"><button class="btn sm" ${u.avatar_url?'':'disabled'} data-act="reviewUser" data-user="${u.id}" data-s="approved">Approve</button>
-      <button class="btn sm red" data-act="reviewUser" data-user="${u.id}" data-s="rejected">Reject</button></div></div>`).join('')
-      : '<div class="card muted">Nobody is waiting. 🎉</div>')
-      + '<h2>Recent members</h2>' + ((recent.data||[]).length ? recent.data.map(u => `<div class="card row">${avatar(u.avatar_url, u.full_name, 40)}
-      <div class="sp"><b>${esc(u.full_name)}</b> ${u.is_suspended?'<span class="tag red">Suspended</span>':''}<div class="muted">📍 ${esc(u.area)} · ${ago(u.created_at)}</div></div>
-      <button class="btn sm ${u.is_suspended?'sec':'red'}" data-act="suspend" data-user="${u.id}" data-flag="${!u.is_suspended}">${u.is_suspended?'Restore':'Suspend'}</button></div>`).join('') : '<div class="card muted">No members yet.</div>');
+      <div class="row" style="margin-top:8px">${u.verification_path ? `<button class="btn sm sec" data-act="viewVerify" data-path="${esc(u.verification_path)}">View ID photo</button>` : (u.is_worker === false ? '' : '<span class="tag amb">No ID photo yet</span>')}
+      <button class="btn sm ${u.is_suspended?'sec':'red'}" data-act="suspend" data-user="${u.id}" data-flag="${!u.is_suspended}">${u.is_suspended?'Restore':'Suspend'}</button></div></div>`).join('')
+      : '<div class="card muted">No members yet.</div>');
   } else if (tab === 'jobs') {
     body = '<h2>Jobs waiting for approval</h2>' + (jobsP.length ? jobsP.map(j => `<div class="card">
       <div class="row"><h3 class="sp">${esc(j.title)}</h3><span class="price">${money(j.budget)}</span></div>
@@ -459,30 +513,35 @@ async function viewAdmin(el){
   }
   el.innerHTML = `<div class="stats"><div class="stat"><b>${nMembers}</b><span>Workers</span></div><div class="stat"><b>${nOpen}</b><span>Open jobs</span></div>
     <div class="stat"><b>${nDone}</b><span>Completed</span></div><div class="stat"><b>${nPaid}</b><span>Paid & confirmed</span></div></div>
-    <div class="tabs">${T('people','People',people.length)}${T('jobs','Jobs',jobsP.length)}${T('reports','Reports',reports.length)}</div>${body}`;
+    <div class="tabs">${T('people','People')}${T('jobs','Jobs',jobsP.length)}${T('reports','Reports',reports.length)}</div>${body}`;
 }
 
-const views = { jobs:viewJobs, applications:viewApplications, profile:viewProfile, admin:viewAdmin };
+const views = { jobs:viewJobs, applications:viewApplications, myjobs:viewMyJobs, notifications:viewNotifications, profile:viewProfile, admin:viewAdmin };
 
 /* ====================================================================
-   GUEST HIRER: post a job (no account) and manage it with a private link
+   HIRER: post a job (account is created automatically) and manage it
    ==================================================================== */
-function renderGuestPost(){
+function renderPost(){
   if (state.posted) return renderPosted();
+  const p = state.profile, out = !!(state.session && p);
   app.innerHTML = `<div class="wrap">
     <div class="row" style="margin-bottom:8px"><a class="link" href="#/">← Back</a><span class="sp"></span><span class="brand" style="flex:none">Z Freelancer</span></div>
     <div class="card"><h2>Post a job</h2>
-    <p class="muted" style="margin-top:0">No account needed. Approved workers apply, and you choose who gets the job. Your phone number is only shared with the worker you accept.</p>
-    <form data-form="guestPost">
-      <div class="grid"><div><label>Your name</label><input name="name" required minlength="2" maxlength="60" autocomplete="name"></div>
-      <div><label>Your phone (WhatsApp, 10 digits)</label>${phoneField('')}</div></div>
+    ${out ? `<p class="muted" style="margin-top:0">Posting as <b>${esc(displayName(p))}</b>. Approved workers apply, and you choose who gets the job.</p>`
+      : `<p class="muted" style="margin-top:0">We create a free account for you when you post. Next time you log in with your phone number and the PIN you choose here. Your phone number is only shared with the worker you accept.</p>`}
+    <form data-form="post">
+      ${out ? '' : `<div class="grid"><div><label>First name</label><input name="first_name" required minlength="2" maxlength="50" autocomplete="given-name"></div>
+      <div><label>Last name</label><input name="last_name" required minlength="2" maxlength="50" autocomplete="family-name"></div></div>
+      <label>Your phone (WhatsApp, 10 digits)</label>${phoneField('')}
+      <label>Choose a 6-digit PIN</label><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" required autocomplete="new-password" placeholder="e.g. 482915">
+      <div class="muted">You log in with your phone number and this PIN. Remember it and don't share it. Already posted before? Use the same phone number and PIN.</div>`}
       <label>What do you need done?</label><input name="title" required minlength="3" maxlength="120" placeholder="e.g. Cut the grass at my yard">
       <div class="grid"><div><label>Category</label><select name="category">${opts(CATEGORIES)}</select></div>
-      <div><label>Area</label><input name="area" list="areas" required placeholder="e.g. Roma"></div>
+      <div><label>Area</label><input name="area" list="areas" required placeholder="e.g. Roma" value="${out ? esc(p.area) : ''}"></div>
       <div><label>Budget (Kwacha)</label><input name="budget" type="number" min="0" step="1" required placeholder="150"></div>
       <div><label>Date (optional)</label><input name="job_date" type="date"></div></div>
-      <label>Details</label><textarea name="description" maxlength="2000" placeholder="Size of the job, tools needed, any other details"></textarea>
-      <label>Photos of the work (optional, up to 4)</label>
+      <label>What you expect (details)</label><textarea name="description" maxlength="2000" placeholder="Size of the job, tools needed, what a good result looks like"></textarea>
+      <label>Photos of the work to be done (optional, up to 4)</label>
       <input name="photos" type="file" accept="image/*" multiple><div id="photosPrev" class="gallery"></div>
       ${locationFields(null)}
       <button class="btn full big">Submit job</button>
@@ -490,38 +549,34 @@ function renderGuestPost(){
 }
 
 function renderPosted(){
-  const p = state.posted, link = `${siteUrl()}#/manage/${p.token}`;
-  const wa = waLink(p.phone, `My private link to manage my job "${p.title}" on Z Freelancer (keep it safe, don't share it): ${link}`);
+  const p = state.posted;
   app.innerHTML = `<div class="wrap"><div class="card">
     <h2>✅ Job submitted</h2>
-    <p>An admin will check it, then approved workers can apply.</p>
-    <div class="note"><b>Save your private link now.</b> It is the only way to see applicants, choose a worker, and confirm payment for this job. Don't share it with anyone.</div>
-    <input class="linkbox" id="mlink" readonly value="${esc(link)}" onclick="this.select()">
-    <div class="row" style="margin-top:8px"><button class="btn sm" data-act="copyLink">Copy link</button>
-    ${wa ? `<a class="btn sm sec" target="_blank" rel="noopener" href="${esc(wa)}">Send it to my WhatsApp</a>` : ''}</div>
+    <p>An admin will check it, then approved workers can apply. You will get a notification whenever a worker applies.</p>
+    ${p.created ? `<div class="note"><b>Your account is ready.</b> Log in any time with your phone number <b>${esc(localPhone(p.phone))}</b> and the PIN you just chose. Keep your PIN private.</div>` : ''}
     ${p.failed ? `<p class="muted">${p.failed} photo(s) did not upload. The job was still posted.</p>` : ''}
-    <a class="btn full" href="#/manage/${esc(p.token)}">Open my job page</a>
+    <a class="btn full" href="#/manage/${esc(p.id)}">Open my job</a>
+    <a class="btn sec full" href="#/">Go to my jobs</a>
     <p style="margin-bottom:0"><button class="link" data-act="postAnother">Post another job</button></p>
   </div></div>`;
 }
 
-async function renderManage(token){
-  state.manageToken = token;
+async function renderManage(id){
+  state.manageJob = id;
   app.innerHTML = '<div class="wrap"><p class="muted">Loading your job…</p></div>';
-  const { data, error } = await sb.rpc('guest_get_job', { p_token: token });
-  if (route().page !== 'manage' || state.manageToken !== token) return;
-  if (error) { app.innerHTML = `<div class="wrap"><div class="card"><h2>Something went wrong</h2><p>${esc(error.message)}</p><button class="btn" data-act="gRefresh">Try again</button></div></div>`; return; }
-  if (!data) { app.innerHTML = '<div class="wrap"><div class="card"><h2>Job not found</h2><p class="muted">This link is not valid. Check that you copied the whole link.</p><a class="btn" href="#/post">Post a job</a></div></div>'; return; }
+  const { data, error } = await sb.rpc('hirer_get_job', { p_job: id });
+  if (route().page !== 'manage' || state.manageJob !== id) return;
+  if (error) { app.innerHTML = `<div class="wrap"><div class="card"><h2>Something went wrong</h2><p>${esc(error.message)}</p><button class="btn" data-act="gRefresh">Try again</button> <a class="btn sec" href="#/">My jobs</a></div></div>`; return; }
+  if (!data) { app.innerHTML = '<div class="wrap"><div class="card"><h2>Job not found</h2><p class="muted">This job does not exist, or it belongs to another account.</p><a class="btn" href="#/">My jobs</a></div></div>'; return; }
   state.manage = data; drawManage();
 }
 
 function drawManage(){
   const d = state.manage, j = d.job, loc = d.location, photos = d.photos || [], apps = d.applications || [];
   const acc = apps.find(a => a.status === 'accepted');
-  const stag = { open:'<span class="tag">Open</span>', assigned:'<span class="tag amb">In progress</span>', completed:'<span class="tag gray">Completed</span>', cancelled:'<span class="tag red">Cancelled</span>' };
-  let tag = stag[j.status], body = '';
-  if (j.status === 'open' && j.approval_status === 'pending') { tag = '<span class="tag amb">Waiting for approval</span>'; body = '<div class="note">An admin is checking your job. Workers will see it once it is approved. Open this page again later to see who applied.</div>'; }
-  else if (j.status === 'open' && j.approval_status === 'rejected') { tag = '<span class="tag red">Not approved</span>'; body = '<div class="note">This job was not approved, so workers cannot see it.</div>'; }
+  let body = '';
+  if (j.status === 'open' && j.approval_status === 'pending') body = '<div class="note">An admin is checking your job. Workers will see it once it is approved. You will get a notification when someone applies.</div>';
+  else if (j.status === 'open' && j.approval_status === 'rejected') body = '<div class="note">This job was not approved, so workers cannot see it.</div>';
   else if (j.status === 'open') {
     body = apps.length ? apps.map(a => { const w = a.worker; return `<div class="applicant">
       <div class="row">${avatar(w.avatar_url, w.full_name, 48)}<div class="sp"><b>${esc(w.full_name)}</b>
@@ -529,7 +584,7 @@ function drawManage(){
       ${a.note ? `<p style="margin:6px 0">${esc(a.note)}</p>` : ''}
       ${w.categories && w.categories.length ? `<div class="muted">Does: ${esc(w.categories.join(', '))}</div>` : ''}
       <div class="row" style="margin-top:6px"><button class="btn sm" data-act="gAccept" data-id="${a.id}">Choose ${esc(w.full_name.split(' ')[0])}</button></div></div>`; }).join('')
-      : '<p class="muted" style="margin:8px 0 0">No applicants yet. Check back soon.</p>';
+      : '<p class="muted" style="margin:8px 0 0">No applicants yet. You will be notified when someone applies.</p>';
   } else if (acc) {
     const w = acc.worker, wa = waLink(w.phone, `Hi ${w.full_name.split(' ')[0]}, about "${j.title}" on Z Freelancer.`);
     let pay = '';
@@ -553,12 +608,12 @@ function drawManage(){
   }
   if (j.status === 'open') body += '<div style="margin-top:10px"><button class="btn sm red" data-act="gCancel">Cancel job</button></div>';
   app.innerHTML = `<div class="wrap">
-    <div class="row" style="margin-bottom:8px"><span class="brand">Z Freelancer</span><button class="btn sec sm" data-act="gRefresh">Refresh</button></div>
-    <div class="card"><div class="row"><h2 class="sp" style="margin:0">${esc(j.title)}</h2>${tag}</div>
+    <div class="row" style="margin-bottom:8px"><a class="link" href="#/">← My jobs</a><span class="sp"></span><button class="btn sec sm" data-act="gRefresh">Refresh</button></div>
+    <div class="card"><div class="row"><h2 class="sp" style="margin:0">${esc(j.title)}</h2>${jobTag(j)}</div>
       <div class="row" style="margin:6px 0"><span class="tag">${esc(j.category)}</span><span class="muted">📍 ${esc(j.area)}</span><span class="muted">📅 ${fmtDate(j.job_date)}</span><span class="price sp" style="text-align:right">${money(j.budget)}</span></div>
       ${j.description ? `<p style="margin:6px 0">${esc(j.description)}</p>` : ''}
       ${gallery(photos, true)}${body}</div>
-    <div class="card muted">This page is private to you. Anyone with this link can manage this job, so don't share it. <a href="#/post">Post another job</a></div></div>`;
+    <div class="card muted"><a href="#/post">Post another job</a></div></div>`;
 }
 
 /* ---------- click actions ---------- */
@@ -568,18 +623,23 @@ const rpc = async (fn, args, okMsg) => {
   if (okMsg) toast(okMsg);
   render();
 };
-const grpc = async (fn, args, okMsg) => {
-  const { error } = await sb.rpc(fn, { p_token: state.manageToken, ...args });
+const hrpc = async (fn, args, okMsg) => {
+  const { error } = await sb.rpc(fn, { p_job: state.manageJob, ...args });
   if (error) { toast(error.message); return false; }
   if (okMsg) toast(okMsg);
-  await renderManage(state.manageToken); return true;
+  await renderManage(state.manageJob); return true;
 };
 const act = {
   authMode: d => { state.authMode = d.m; renderAuth(); },
-  logout: async () => { await sb.auth.signOut(); },
+  logout: async () => { await sb.auth.signOut(); location.hash = '#/'; },
   refresh: async () => { await loadProfile(); render(); },
   goto: d => { state.view = d.v; render(); window.scrollTo(0,0); },
   adminTab: d => { state.adminTab = d.t; render(); },
+  openNotif: d => {
+    if (d.link) { location.hash = d.link; return; }
+    const m = { new_job:'jobs', accepted:'applications', completed:'applications', paid:'applications', cancelled:'applications', rated:'profile' };
+    if (m[d.kind] && tabsFor().some(t => t[0] === m[d.kind])) { state.view = m[d.kind]; render(); window.scrollTo(0,0); }
+  },
 
   openJob: async d => {
     const j = state.jobs[d.id]; if (!j) return;
@@ -603,10 +663,14 @@ const act = {
   report: d => openModal(`<h2>Report</h2><form data-form="report" data-job="${d.job||''}" data-user="${d.user||''}">
     <label>What happened?</label><textarea name="reason" required minlength="3" maxlength="500" placeholder="Fake job, payment not received, abusive, tried to take it off the app…"></textarea>
     <button class="btn red full">Send report</button></form>`),
-  reviewUser: async d => { if (d.s === 'rejected' && !confirm('Reject this person?')) return; await rpc('admin_review_user', { p_user: d.user, p_status: d.s }, d.s === 'approved' ? 'Approved' : 'Rejected'); },
   reviewJob: async d => { if (d.s === 'rejected' && !confirm('Reject this job?')) return; await rpc('admin_review_job', { p_job: d.id, p_status: d.s }, d.s === 'approved' ? 'Job approved' : 'Job rejected'); },
   suspend: async d => { await rpc('admin_set_suspended', { p_user: d.user, p_flag: d.flag === 'true' }, 'Done'); },
   adminDeleteJob: async d => { if (!confirm('Delete this job permanently?')) return; const { error } = await sb.from('jobs').delete().eq('id', d.id); if (error) return toast(error.message); toast('Job deleted'); render(); },
+  viewVerify: async d => {
+    const { data, error } = await sb.storage.from('verification').createSignedUrl(d.path, 120);
+    if (error) return toast(error.message);
+    openModal(`<h2>Verification photo</h2><img src="${esc(data.signedUrl)}" alt="Verification photo" style="width:100%;border-radius:12px"><p class="muted">Only admins can see this photo.</p><button class="btn sec sm" data-act="closeModal">Close</button>`);
+  },
 
   /* location pin (used when posting and when editing) */
   useGps: (d, t) => {
@@ -622,17 +686,12 @@ const act = {
   },
   clearGps: (d, t) => { const f = t.closest('form'); f.elements.latitude.value = ''; f.elements.longitude.value = ''; f.querySelector('.gpsStatus').textContent = 'No pin yet.'; },
 
-  /* guest hirer actions */
-  copyLink: async () => {
-    const box = document.getElementById('mlink');
-    try { await navigator.clipboard.writeText(box.value); toast('Link copied'); }
-    catch (e) { box.select(); document.execCommand && document.execCommand('copy'); toast('Link copied'); }
-  },
-  postAnother: () => { state.posted = null; renderGuestPost(); },
-  gRefresh: () => renderManage(state.manageToken),
-  gAccept: async d => { if (confirm('Choose this worker? The other applicants will be declined.')) await grpc('guest_accept', { p_app_id: d.id }, 'Worker chosen. You can now WhatsApp them.'); },
-  gComplete: async () => { if (confirm('Mark this job as completed?')) await grpc('guest_complete', {}, 'Job completed. Now confirm your payment.'); },
-  gCancel: async () => { if (confirm('Cancel this job?')) await grpc('guest_cancel', {}, 'Job cancelled'); },
+  /* hirer actions */
+  postAnother: () => { state.posted = null; renderPost(); },
+  gRefresh: () => renderManage(state.manageJob),
+  gAccept: async d => { if (confirm('Choose this worker? The other applicants will be declined.')) await hrpc('hirer_accept', { p_app_id: d.id }, 'Worker chosen. You can now WhatsApp them.'); },
+  gComplete: async () => { if (confirm('Mark this job as completed?')) await hrpc('hirer_complete', {}, 'Job completed. Now confirm your payment.'); },
+  gCancel: async () => { if (confirm('Cancel this job?')) await hrpc('hirer_cancel', {}, 'Job cancelled'); },
   gPay: d => openModal(`<h2>Confirm payment</h2><p class="muted">Confirm that you paid ${esc(d.name)}. They will then be asked to confirm they received it.</p>
     <form data-form="gPayment"><label>Amount paid (Kwacha)</label><input name="amount" type="number" min="0" step="1" required value="${Number(d.amount)}">
       <label>How did you pay?</label><select name="method">${opts(PAY_METHODS)}</select>
@@ -655,27 +714,32 @@ const forms = {
   login: async f => {
     const v = Object.fromEntries(new FormData(f));
     const { error } = await sb.auth.signInWithPassword({ email: toLoginEmail(v.login_id), password: v.password });
-    if (error) toast(error.message === 'Invalid login credentials' ? 'Wrong phone/email or password' : error.message);
+    if (error) toast(error.message === 'Invalid login credentials' ? 'Wrong phone/email or password/PIN' : error.message);
   },
   signup: async f => {
-    const v = Object.fromEntries(new FormData(f)), photo = f.elements.photo.files[0];
-    if (!photo) return toast('Please add a profile photo');
+    const v = Object.fromEntries(new FormData(f)), verify = f.elements.verify.files[0], photo = f.elements.photo.files[0];
+    if (!verify) return toast('Please add your verification photo');
     if (!validPhone(v.phone)) return toast('Phone number must be 10 digits starting with 0, e.g. 0971234567');
     const first = v.first_name.trim(), last = v.last_name.trim();
     const email = (v.email || '').trim() || phoneEmail(v.phone);
-    const { data, error } = await sb.auth.signUp({ email, password: v.password, options: { data: {
-      first_name: first, last_name: last, full_name: first + ' ' + last, phone: '+26' + v.phone, area: v.area.trim(),
-      is_worker: true, is_hirer: false } } });
-    if (error) return toast(error.message);
-    if (!data.session) { state.authMode = 'login'; renderAuth(); toast('Check your email to confirm, then log in and add your photo.'); return; }
-    state.session = data.session;
-    try { await uploadAvatar(photo); } catch (err) { toast('Account created, but the photo did not upload. Add it on the next screen.'); }
-    await loadProfile(); render();
+    state.busy = true;
+    try {
+      const { data, error } = await sb.auth.signUp({ email, password: v.password, options: { data: {
+        first_name: first, last_name: last, full_name: first + ' ' + last, phone: '+26' + v.phone, area: v.area.trim(),
+        is_worker: true, is_hirer: false } } });
+      if (error) return toast(error.message);
+      if (!data.session) { state.authMode = 'login'; renderAuth(); toast('Check your email to confirm, then log in and add your verification photo.'); return; }
+      state.session = data.session;
+      try { await uploadVerification(verify); } catch (err) { toast('Account created, but the verification photo did not upload. Add it on the next screen.'); }
+      if (photo) { try { await uploadAvatar(photo); } catch (err) { /* profile picture is optional */ } }
+      await loadProfile();
+    } finally { state.busy = false; }
+    render();
   },
-  photo: async f => {
-    const photo = f.elements.photo.files[0];
+  verify: async f => {
+    const photo = f.elements.verify.files[0];
     if (!photo) return toast('Please choose a photo');
-    try { await uploadAvatar(photo); } catch (err) { return toast(err.message || 'Photo upload failed'); }
+    try { await uploadVerification(photo); } catch (err) { return toast(err.message || 'Photo upload failed'); }
     await loadProfile(); toast('Photo saved'); render();
   },
   apply: async f => {
@@ -691,57 +755,85 @@ const forms = {
     closeModal(); toast('Report sent. We will review it.');
   },
   profile: async f => {
-    const fd = new FormData(f), v = Object.fromEntries(fd), photo = f.elements.photo.files[0];
+    const fd = new FormData(f), v = Object.fromEntries(fd), p = state.profile, h = hirerOnly(p);
+    const photo = f.elements.photo && f.elements.photo.files[0], verify = f.elements.verify && f.elements.verify.files[0];
     if (!validPhone(v.phone)) return toast('Phone number must be 10 digits starting with 0, e.g. 0971234567');
-    const { error } = await sb.from('profiles').update({ first_name: v.first_name.trim(), last_name: v.last_name.trim(), area: v.area.trim(), bio: v.bio.trim(),
-      categories: fd.getAll('cat'), available: !!v.available }).eq('id', state.profile.id);
+    const first = v.first_name.trim(), last = v.last_name.trim();
+    const upd = { first_name: first, last_name: last, full_name: (first + ' ' + last).trim(), area: v.area.trim() };
+    if (!h) Object.assign(upd, { bio: v.bio.trim(), categories: fd.getAll('cat'), available: !!v.available });
+    const { error } = await sb.from('profiles').update(upd).eq('id', p.id);
     if (error) return toast(error.message);
-    const { error: e2 } = await sb.from('private_contacts').update({ phone: '+26' + v.phone }).eq('user_id', state.profile.id);
+    const { error: e2 } = await sb.from('private_contacts').update({ phone: '+26' + v.phone }).eq('user_id', p.id);
     if (e2) return toast(e2.message);
     if (photo) { try { await uploadAvatar(photo); } catch (err) { toast('Saved, but the photo did not upload: ' + (err.message || '')); } }
+    if (verify) { try { await uploadVerification(verify); } catch (err) { toast('Saved, but the verification photo did not upload: ' + (err.message || '')); } }
     await loadProfile(); toast('Profile saved'); render();
   },
 
-  /* guest hirer forms */
-  guestPost: async f => {
+  /* hirer forms */
+  post: async f => {
     const v = Object.fromEntries(new FormData(f)), files = [...f.elements.photos.files].slice(0, 4);
-    if (!validPhone(v.phone)) return toast('Phone number must be 10 digits starting with 0, e.g. 0971234567');
-    if (!v.latitude && !v.address_note.trim()) return toast('Add a pin or a landmark so the worker can find you');
-    const { data, error } = await sb.rpc('create_guest_job', { p_name: v.name.trim(), p_phone: '+26' + v.phone, p_title: v.title.trim(),
-      p_description: v.description.trim(), p_category: v.category, p_area: v.area.trim(), p_budget: Number(v.budget), p_date: v.job_date || null,
-      p_lat: v.latitude ? Number(v.latitude) : null, p_lng: v.longitude ? Number(v.longitude) : null, p_note: v.address_note.trim() });
-    if (error) return toast(error.message);
-    const { out_job_id: jobId, out_token: token } = data[0];
-    const paths = []; let failed = 0;
-    for (let i = 0; i < files.length; i++) {
-      try {
-        const blob = await resizeImage(files[i], 1280, 0.8), path = `${jobId}/${i + 1}.jpg`;
-        const { error: ue } = await sb.storage.from('job-photos').upload(path, blob, { contentType:'image/jpeg' });
-        if (ue) throw ue; paths.push(path);
-      } catch (e) { failed++; }
+    const out = !!(state.session && state.profile);
+    if (!out) {
+      if (!validPhone(v.phone)) return toast('Phone number must be 10 digits starting with 0, e.g. 0971234567');
+      if (!/^\d{6}$/.test(v.pin || '')) return toast('Your PIN must be exactly 6 digits');
     }
-    if (paths.length) { const { error: pe } = await sb.rpc('add_job_photos', { p_token: token, p_paths: paths }); if (pe) failed += paths.length; }
-    state.posted = { token, phone: '+26' + v.phone, title: v.title.trim(), failed };
+    if (!v.latitude && !v.address_note.trim()) return toast('Add a pin or a landmark so the worker can find you');
+    state.busy = true;
+    try {
+      let created = false, phone = state.phone;
+      if (!out) {
+        const first = v.first_name.trim(), last = v.last_name.trim(), email = phoneEmail(v.phone);
+        phone = '+26' + v.phone;
+        const { data: su, error: se } = await sb.auth.signUp({ email, password: v.pin, options: { data: {
+          first_name: first, last_name: last, full_name: first + ' ' + last, phone, area: v.area.trim(), is_worker: false, is_hirer: true } } });
+        if (se) {
+          if (!/registered|exists/i.test(se.message)) return toast(se.message);
+          const { error: ie } = await sb.auth.signInWithPassword({ email, password: v.pin });
+          if (ie) return toast('This phone number already has an account. Type its PIN to continue.');
+        } else {
+          if (!su.session) return toast('Account created, but Supabase wants email confirmation. Turn "Confirm email" off in Auth settings, then log in.');
+          created = true;
+        }
+        const { data: s2 } = await sb.auth.getSession(); state.session = s2.session;
+        await loadProfile();
+      }
+      const { data: jobId, error } = await sb.rpc('create_hirer_job', { p_title: v.title.trim(), p_description: v.description.trim(), p_category: v.category,
+        p_area: v.area.trim(), p_budget: Number(v.budget), p_date: v.job_date || null,
+        p_lat: v.latitude ? Number(v.latitude) : null, p_lng: v.longitude ? Number(v.longitude) : null, p_note: v.address_note.trim() });
+      if (error) return toast(error.message);
+      const paths = []; let failed = 0;
+      for (let i = 0; i < files.length; i++) {
+        try {
+          const blob = await resizeImage(files[i], 1280, 0.8), path = `${jobId}/${i + 1}.jpg`;
+          const { error: ue } = await sb.storage.from('job-photos').upload(path, blob, { contentType:'image/jpeg' });
+          if (ue) throw ue; paths.push(path);
+        } catch (e) { failed++; }
+      }
+      if (paths.length) { const { error: pe } = await sb.rpc('hirer_add_job_photos', { p_job: jobId, p_paths: paths }); if (pe) failed += paths.length; }
+      state.posted = { id: jobId, phone, title: v.title.trim(), failed, created };
+      await loadProfile();
+    } finally { state.busy = false; }
     render();
   },
   gPayment: async f => {
     const v = Object.fromEntries(new FormData(f));
-    if (await grpc('guest_confirm_payment', { p_method: v.method, p_ref: v.ref.trim(), p_amount: Number(v.amount) }, 'Payment recorded. The worker will now confirm.')) closeModal();
+    if (await hrpc('hirer_confirm_payment', { p_method: v.method, p_ref: v.ref.trim(), p_amount: Number(v.amount) }, 'Payment recorded. The worker will now confirm.')) closeModal();
   },
   gRate: async f => {
     const v = Object.fromEntries(new FormData(f));
-    if (await grpc('guest_review_worker', { p_rating: Number(v.rating), p_comment: v.comment.trim() }, 'Thanks for your rating')) closeModal();
+    if (await hrpc('hirer_review_worker', { p_rating: Number(v.rating), p_comment: v.comment.trim() }, 'Thanks for your rating')) closeModal();
   },
   gReport: async f => {
     const v = Object.fromEntries(new FormData(f));
-    const { error } = await sb.rpc('guest_report', { p_token: state.manageToken, p_reason: v.reason.trim() });
+    const { error } = await sb.rpc('hirer_report', { p_job: state.manageJob, p_reason: v.reason.trim() });
     if (error) return toast(error.message);
     closeModal(); toast('Report sent. We will review it.');
   },
   gLocation: async f => {
     const v = Object.fromEntries(new FormData(f));
     if (!v.latitude && !v.address_note.trim()) return toast('Add a pin or a landmark');
-    if (await grpc('guest_set_location', { p_lat: v.latitude ? Number(v.latitude) : null, p_lng: v.longitude ? Number(v.longitude) : null, p_note: v.address_note.trim() }, 'Location saved')) closeModal();
+    if (await hrpc('hirer_set_location', { p_lat: v.latitude ? Number(v.latitude) : null, p_lng: v.longitude ? Number(v.longitude) : null, p_note: v.address_note.trim() }, 'Location saved')) closeModal();
   }
 };
 document.addEventListener('submit', async e => {
