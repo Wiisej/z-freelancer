@@ -20,7 +20,7 @@
   const phoneErr = 'Phone number must be 10 digits starting with 0, e.g. 0971234567';
 
   /* Admin WhatsApp number shown on the "Forgot password" screen, e.g. '0971234567'. Leave '' to hide the button. */
-  const ADMIN_WHATSAPP = '';
+  const ADMIN_WHATSAPP = '0974788121';
   const RESET_REDIRECT = () => location.href.split('#')[0];
 
   /* ---------------- landing + login ---------------- */
