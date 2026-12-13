@@ -407,3 +407,52 @@
   setInterval(bar, 2000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
 })();
+
+/* ---------------- stay logged in; ask for the password after 1 minute idle ---------------- */
+(function () {
+  if (!sb) return;
+  const LOCK_MS = 60000;
+  let lastAct = Date.now(), locked = false;
+
+  ['pointerdown', 'keydown', 'input', 'change', 'scroll', 'touchmove'].forEach(ev =>
+    document.addEventListener(ev, () => { if (!locked) lastAct = Date.now(); }, { capture: true, passive: true }));
+
+  function unlock() {
+    locked = false; lastAct = Date.now();
+    const o = document.getElementById('lockBox'); if (o) o.remove();
+  }
+
+  function lock() {
+    if (locked || !state.session) return;
+    locked = true;
+    const o = document.createElement('div');
+    o.id = 'lockBox'; o.className = 'idle';
+    o.innerHTML = `<div class="card" role="alertdialog"><h2>Welcome back</h2>
+      <p class="muted" style="margin-top:0">You were away for a while. Enter your password or PIN to continue.</p>
+      <form id="lockForm"><input name="password" type="password" required minlength="6" autocomplete="current-password" placeholder="Password or PIN">
+        <div id="lockErr" class="muted" style="color:var(--red);margin-top:6px"></div>
+        <button class="btn full">Continue</button></form>
+      <p style="margin:12px 0 0"><button type="button" class="link" id="lockOut">Log out</button></p></div>`;
+    document.body.appendChild(o);
+    const input = o.querySelector('input'); setTimeout(() => input.focus(), 50);
+    o.querySelector('#lockOut').onclick = async () => { unlock(); await sb.auth.signOut(); location.hash = '#/'; };
+    o.querySelector('#lockForm').onsubmit = async e => {
+      e.preventDefault();
+      const btn = o.querySelector('button.btn'), err = o.querySelector('#lockErr');
+      btn.disabled = true; err.textContent = '';
+      try {
+        const { error } = await sb.auth.signInWithPassword({ email: state.session.user.email, password: input.value });
+        if (error) { err.textContent = 'Wrong password or PIN'; input.value = ''; }
+        else unlock();
+      } catch (x) { err.textContent = 'Could not check. Try again.'; }
+      btn.disabled = false;
+    };
+  }
+
+  setInterval(() => {
+    /* keep the old 30-second auto-logout in index.html from ever firing */
+    try { lastActive = Date.now(); if (warnEnds) hideIdle(); } catch (e) {}
+    if (!state.session) { if (locked) unlock(); lastAct = Date.now(); return; }
+    if (!locked && Date.now() - lastAct >= LOCK_MS) lock();
+  }, 1000);
+})();
