@@ -1,4 +1,5 @@
-/* Z Freelancer: onboarding landing + step-by-step wizards (post a job, register as worker).
+/* Z Freelancer: onboarding landing + step-by-step wizards (post a job, register as worker),
+   forgot password, sky-blue background, pop-up notifications and app-icon badge.
    Loaded AFTER the main script in index.html. It replaces renderAuth() and renderPost(). */
 (function () {
   const css = document.createElement('style');
@@ -9,6 +10,8 @@
     .wzrow .btn{flex:1}
     .btn small{font-weight:500;opacity:.9;font-size:13px}
     .choice{margin-top:12px}
+    body{background:#87CEEB}
+    footer{color:#1c2321 !important}
   `;
   document.head.appendChild(css);
 
@@ -19,7 +22,7 @@
   const val = (d, k) => esc(d[k] || '');
   const phoneErr = 'Phone number must be 10 digits starting with 0, e.g. 0971234567';
 
-  /* Admin WhatsApp number shown on the "Forgot password" screen, e.g. '0971234567'. Leave '' to hide the button. */
+  /* Admin WhatsApp number shown on the "Forgot password" screen. Leave '' to hide the button. */
   const ADMIN_WHATSAPP = '0974788121';
   const RESET_REDIRECT = () => location.href.split('#')[0];
 
@@ -348,4 +351,59 @@
   };
 
   if (cfgOk && app.innerHTML.trim()) render();
+})();
+
+/* ---------------- pop-up notifications + app icon badge ---------------- */
+(function () {
+  if (!('Notification' in window) || !('serviceWorker' in navigator) || !sb) return;
+  const key = () => 'zf-seen-' + state.session.user.id;
+  const load = () => { try { return JSON.parse(localStorage.getItem(key()) || 'null'); } catch (e) { return null; } };
+  const save = ids => { try { localStorage.setItem(key(), JSON.stringify(ids.slice(-100))); } catch (e) {} };
+
+  async function show(n) {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      await reg.showNotification(n.title, { body: (n.body || '') + (state.unread > 1 ? '\n' + state.unread + ' unread in total' : ''), icon: 'icon-192.png', tag: n.id });
+    } catch (e) { try { new Notification(n.title, { body: n.body || '' }); } catch (e2) {} }
+  }
+
+  async function check() {
+    if (!state.session || Notification.permission !== 'granted') return;
+    const { data } = await sb.from('notifications').select('id,title,body').eq('user_id', state.session.user.id)
+      .eq('is_read', false).order('created_at', { ascending: false }).limit(10);
+    if (!data) return;
+    const seen = load();
+    if (seen === null) { save(data.map(n => n.id)); return; }
+    const fresh = data.filter(n => !seen.includes(n.id)).reverse();
+    for (const n of fresh) await show(n);
+    if (fresh.length) save(seen.concat(fresh.map(n => n.id)));
+  }
+
+  function bar() {
+    const has = document.getElementById('notifBar');
+    if (!(state.session && Notification.permission === 'default')) { if (has) has.remove(); return; }
+    if (has) return;
+    const b = document.createElement('div');
+    b.id = 'notifBar'; b.className = 'toast'; b.style.cssText = 'bottom:70px;display:flex;gap:10px;align-items:center';
+    b.innerHTML = '🔔 Get pop-up alerts <button type="button" class="btn sm" id="notifOn">Turn on</button>';
+    document.body.appendChild(b);
+    document.getElementById('notifOn').onclick = async () => {
+      const p = await Notification.requestPermission();
+      b.remove();
+      if (p === 'granted') { toast('Pop-up alerts are on'); check(); }
+    };
+  }
+
+  function badge() {
+    try {
+      const n = state.session ? state.unread : 0;
+      if (n > 0 && navigator.setAppBadge) navigator.setAppBadge(n).catch(() => {});
+      else if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
+    } catch (e) {}
+  }
+
+  setInterval(badge, 3000);
+  setInterval(check, 15000);
+  setInterval(bar, 2000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
 })();
